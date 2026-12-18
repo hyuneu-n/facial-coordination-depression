@@ -189,13 +189,18 @@ class CoordBranch(nn.Module):
     nospd  : 윈도우 공분산 상삼각을 그대로 Linear -> GRU   (곡면 기하 제거)
     notime : 윈도우 공분산 -> SPD LogEig -> 평균          (시간 모델링 제거)
     nocov  : 공분산 대신 윈도우별 특징 평균 -> GRU         (coordination 자체 제거)
+    diag   : 공분산의 비대각 성분을 0으로 -> 이후 full 과 동일 (관계만 제거, 용량 동일)
     """
 
-    MODES = ('full', 'nospd', 'notime', 'nocov')
+    MODES = ('full', 'nospd', 'notime', 'nocov', 'diag')
 
     def __init__(self, d=20, out=16, h=32, mode='full'):
         super().__init__()
         assert mode in self.MODES, mode
+        # BiMap 출력 차원은 입력 차원을 넘을 수 없다. out > d 이면 W M W^T 의
+        # 계급이 d 로 제한되어 고유값이 중복되고, eigh 역전파가 1/(li-lj) 에서
+        # 발산해 학습이 NaN 으로 깨진다. d >= 16 인 기존 설정에서는 변화 없음.
+        out = min(out, d)
         self.d, self.out, self.mode = d, out, mode
         if mode == 'nocov':
             in_dim = d
@@ -235,7 +240,12 @@ class CoordBranch(nn.Module):
             emb = self.pre(v.reshape(B, K, -1))
         else:
             B, K = covs.shape[0], covs.shape[1]
-            v = self._logeig(covs.reshape(B * K, self.d, self.d))
+            C = covs
+            if self.mode == 'diag':
+                # 분산(대각)은 남기고 특징 쌍의 동시변화(비대각)만 지운다.
+                # 구조와 파라미터는 full 과 완전히 같으므로 용량 효과가 통제된다.
+                C = C * torch.eye(self.d, device=C.device, dtype=C.dtype)
+            v = self._logeig(C.reshape(B * K, self.d, self.d))
             emb = self.pre(v.reshape(B, K, -1))
         if self.mode == 'notime':
             return emb.mean(1)
@@ -280,7 +290,30 @@ def _mk(host, mode):
     return f
 
 
+class CoordOnly(nn.Module):
+    """coordination 브랜치만으로 분류. host 없이 단독 학습해 표현 품질을 잰다."""
+
+    needs_covs = True
+
+    def __init__(self, dv, da, mode='full', d=20, out=16):
+        super().__init__()
+        self.coord = CoordBranch(d=d, out=out, mode=mode)
+        self.cls = nn.Sequential(nn.Linear(self.coord.odim, 64), nn.ReLU(),
+                                 nn.Dropout(0.5), nn.Linear(64, 1))
+
+    def forward(self, xv, xa, covs=None, wfeat=None):
+        return self.cls(self.coord(covs, wfeat)).squeeze(-1)
+
+
+def _mk_coordonly(mode):
+    def f(dv, da, **kw):
+        return CoordOnly(dv, da, mode=mode, **kw)
+    f.needs_covs = True
+    return f
+
+
 REGISTRY = dict(REGISTRY_BASE)
+REGISTRY['coordonly'] = _mk_coordonly('full')
 REGISTRY['ours'] = Ours
 for _h in list(REGISTRY_BASE):
     for _m in CoordBranch.MODES:

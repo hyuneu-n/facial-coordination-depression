@@ -143,7 +143,7 @@ def fit_eval(model_name, d, tr, va, te, seed, covs=None, wfeat=None, early=None,
         return net(a, b, **kw)
 
     itr = np.where(tr)[0]; iva = np.where(va)[0]; ite = np.where(te)[0]
-    best, bp, bep = -1, None, -1
+    best, bp, bpv, bep = -1, None, None, -1
     for ep in range(EP):
         net.train()
         perm = np.random.permutation(len(itr))
@@ -159,12 +159,13 @@ def fit_eval(model_name, d, tr, va, te, seed, covs=None, wfeat=None, early=None,
         except ValueError:
             a = -1
         if a > best:
-            best, bp, bep = a, pt, ep
+            best, bp, bpv, bep = a, pt, pv, ep
             if early or segs:
                 torch.save(net.state_dict(), f'/tmp/bench_best_{model_name}_{seed}.pt')
     if bp is None:
         with torch.no_grad():
             bp = torch.sigmoid(fwd(ite)).cpu().numpy()
+            bpv = torch.sigmoid(fwd(iva)).cpu().numpy()
 
     early_preds, seg_preds = {}, {}
     if early or segs:
@@ -206,7 +207,7 @@ def fit_eval(model_name, d, tr, va, te, seed, covs=None, wfeat=None, early=None,
                     early_preds[fr] = torch.sigmoid(net(Xvc, Xac, covs=Cc)).cpu().numpy()
                 else:
                     early_preds[fr] = torch.sigmoid(net(Xvc, Xac)).cpu().numpy()
-    return bp, ite, nparams(net), early_preds, seg_preds
+    return bp, ite, nparams(net), early_preds, seg_preds, (bpv, iva)
 
 
 def main():
@@ -250,8 +251,8 @@ def main():
         sg_store = {g: np.zeros(len(y)) for g in (segl or [])}
         for tr, va, te in make_folds(d, seed=s):
             cw = prep_covs(d, tr, a.pca) if needs_covs(a.model) else (None, None)
-            p, ite, npar, eprd, sprd = fit_eval(a.model, d, tr, va, te, s, covs=cw[0], wfeat=cw[1],
-                                                early=fracs, pca_dim=a.pca, segs=segl)
+            p, ite, npar, eprd, sprd, _vp = fit_eval(a.model, d, tr, va, te, s, covs=cw[0], wfeat=cw[1],
+                                                     early=fracs, pca_dim=a.pca, segs=segl)
             preds[ite] = p; mask[ite] = True
             for f, v in eprd.items():
                 ep_store[f][ite] = v
